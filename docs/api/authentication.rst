@@ -47,3 +47,20 @@ Authentication policies have been deprecated by the new security system.  See
   .. autoclass:: RepozeWho1AuthenticationPolicy
      :members:
      :inherited-members:
+
+Ticket Revocation
+~~~~~~~~~~~~~~~~~
+
+The ``revocation`` argument of :class:`AuthTktAuthenticationPolicy` and
+:class:`AuthTktCookieHelper` accepts a :class:`pyramid.revocation.RevocationStore`,
+a filesystem path to a shared revocation table, or ``None``.  The store is
+documented in its own module:
+
+.. automodule:: pyramid.revocation
+
+  .. autoclass:: RevocationStore
+     :members:
+
+  .. autofunction:: ticket_fingerprint
+
+  .. autofunction:: ticket_signature

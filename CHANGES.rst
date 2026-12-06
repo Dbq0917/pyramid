@@ -4,6 +4,18 @@ unreleased
 Features
 --------
 
+- Add ``pyramid.revocation.RevocationStore`` and a ``revocation`` option to
+  ``AuthTktAuthenticationPolicy`` and ``AuthTktCookieHelper``.  A shared,
+  file-backed revocation table makes a logout recorded on one node
+  immediately rejected by every other node (and after restart), and
+  ``AuthTktAuthenticationPolicy.revoke_user`` bumps a per-user credential
+  generation so changing a password invalidates every ticket previously
+  issued to that user while newly issued tickets keep working.  The store
+  imports previous-generation JSON/CSV/line-oriented tables with defaults
+  for missing rows, atomically writes the table, and preserves an
+  unreadable table as a ``*.corrupt-*`` copy while failing open so a bad
+  table can never lock all users out.
+
 - Remove ``setuptools`` as a dependency.
   See https://github.com/Pylons/pyramid/pull/3847
 

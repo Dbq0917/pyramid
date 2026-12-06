@@ -3,6 +3,8 @@ import binascii
 from codecs import utf_8_decode, utf_8_encode
 from collections import namedtuple
 import hashlib
+import logging
+import os
 import re
 import time as time_mod
 from urllib.parse import quote, unquote
@@ -12,6 +14,7 @@ from zope.interface import implementer
 
 from pyramid.authorization import Authenticated, Everyone
 from pyramid.interfaces import IAuthenticationPolicy, IDebugLogger
+from pyramid.revocation import RevocationStore
 from pyramid.util import (
     SimpleSerializer,
     ascii_,
@@ -21,6 +24,8 @@ from pyramid.util import (
 )
 
 VALID_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9+_-]*$")
+
+logger = logging.getLogger(__name__)
 
 
 class CallbackAuthenticationPolicy:
@@ -573,6 +578,21 @@ class AuthTktAuthenticationPolicy(CallbackAuthenticationPolicy):
         Default: ``'Lax'``.  The 'samesite' option of the session cookie. Set
         the value to the string ``'None'`` to turn off the samesite option.
 
+    ``revocation``
+
+        Default: ``None``.  A shared revocation mechanism used to reject
+        tickets after logout or after a password change.  May be a
+        :class:`pyramid.revocation.RevocationStore` instance, a filesystem
+        path (``str`` or :class:`os.PathLike`) to a shared revocation table
+        file (a store is created for it), or ``None`` to keep the stateless
+        signed-ticket behavior.  When configured, :meth:`forget` records the
+        presented ticket as revoked so every node sharing the table rejects
+        it immediately (and after restart), and tickets carry a per-user
+        credential generation that :meth:`revoke_user` can bump to invalidate
+        all previously issued tickets for that user.  Unreadable legacy
+        tables are preserved and treated as empty rather than locking users
+        out.  Optional.
+
     .. versionchanged:: 1.4
 
        Added the ``hashalg`` option, defaulting to ``sha512``.
@@ -610,6 +630,7 @@ class AuthTktAuthenticationPolicy(CallbackAuthenticationPolicy):
         parent_domain=False,
         domain=None,
         samesite='Lax',
+        revocation=None,
     ):
         self.cookie = AuthTktCookieHelper(
             secret,
@@ -626,9 +647,36 @@ class AuthTktAuthenticationPolicy(CallbackAuthenticationPolicy):
             parent_domain=parent_domain,
             domain=domain,
             samesite=samesite,
+            revocation=revocation,
         )
         self.callback = callback
         self.debug = debug
+
+    def revoke_user(self, userid, reason='password-changed'):
+        """Invalidate every ticket previously issued to ``userid``.
+
+        Bumps the user's credential generation in the shared revocation
+        store; tickets issued afterwards carry the new generation and keep
+        working.  Requires a ``revocation`` store (path or instance) passed
+        to the policy constructor.
+        """
+        store = self.cookie.revocation
+        if store is None:
+            raise RuntimeError(
+                'AuthTktAuthenticationPolicy was not configured with a '
+                'revocation store'
+            )
+        return store.revoke_user(userid, reason=reason)
+
+    def revoke_ticket(self, ticket, **kw):
+        """Revoke a specific auth-tkt cookie value in the shared store."""
+        store = self.cookie.revocation
+        if store is None:
+            raise RuntimeError(
+                'AuthTktAuthenticationPolicy was not configured with a '
+                'revocation store'
+            )
+        return store.revoke_ticket(ticket, **kw)
 
     def unauthenticated_userid(self, request):
         """The userid key within the auth_tkt cookie."""
@@ -950,7 +998,17 @@ class AuthTktCookieHelper:
     ``samesite``
 
         Default: ``'Lax'``.  The 'samesite' option of the session cookie. Set
-        the value to ``None`` to turn off the samesite option. Optional.
+        the value to ``None`` to turn off the samesite option.  Optional.
+
+    ``revocation``
+
+        Default: ``None``.  A :class:`pyramid.revocation.RevocationStore`
+        instance, a filesystem path to a shared revocation table, or ``None``.
+        When configured, tickets found by :meth:`identify` are checked against
+        the shared table (logged-out ticket ids and stale per-user credential
+        generations), :meth:`forget` records the presented ticket as
+        revoked, and tickets minted by :meth:`remember` carry the current
+        user generation.  Optional.
 
     .. versionchanged:: 2.0
 
@@ -992,6 +1050,7 @@ class AuthTktCookieHelper:
         parent_domain=False,
         domain=None,
         samesite='Lax',
+        revocation=None,
     ):
         self.cookie_profile = CookieProfile(
             cookie_name=cookie_name,
@@ -1016,6 +1075,90 @@ class AuthTktCookieHelper:
         self.parent_domain = parent_domain
         self.domain = domain
         self.hashalg = hashalg
+        self.revocation = self._coerce_revocation(revocation)
+
+    @staticmethod
+    def _coerce_revocation(revocation):
+        if revocation is None:
+            return None
+        if isinstance(revocation, RevocationStore):
+            return revocation
+        if isinstance(revocation, (str, os.PathLike)):
+            return RevocationStore(os.fspath(revocation))
+        return revocation
+
+    def _current_user_generation(self, userid):
+        store = self.revocation
+        getter = getattr(store, 'user_generation', None)
+        if getter is None:
+            return 0
+        try:
+            return int(getter(userid) or 0)
+        except Exception:  # revocation must never break ticket issuance
+            logger.exception('could not read user credential generation')
+            return 0
+
+    def _ticket_is_revoked(self, cookie, userid, auth_generation):
+        store = self.revocation
+        if store is None:
+            return False
+        try:
+            checker = getattr(store, 'check_ticket', None)
+            if checker is not None:
+                revoked, _reason = checker(
+                    cookie,
+                    userid=userid,
+                    generation=auth_generation,
+                    hashalg=self.hashalg,
+                )
+            else:
+                is_revoked = getattr(store, 'is_revoked', None)
+                revoked = bool(is_revoked(cookie)) if is_revoked else False
+        except Exception:
+            logger.exception('revocation check failed; allowing the request')
+            return False
+        return bool(revoked)
+
+    def _revoke_present_ticket(self, request):
+        store = self.revocation
+        if store is None:
+            return
+        cookie = request.cookies.get(self.cookie_name)
+        if not cookie:
+            return
+        userid = None
+        try:
+            if self.include_ip:
+                remote_addr = request.environ['REMOTE_ADDR']
+            else:
+                remote_addr = '0.0.0.0'
+            _timestamp, parsed_userid, _tokens, user_data = self.parse_ticket(
+                self.secret, cookie, remote_addr, self.hashalg
+            )
+            userid = parsed_userid
+            for datum in user_data.split('|'):
+                if datum.startswith('userid_type:'):
+                    userid_type = datum[len('userid_type:') :]
+                    decoder = self.userid_type_decoders.get(userid_type)
+                    if decoder:
+                        userid = decoder(userid)
+        except self.BadTicket:
+            pass
+        except Exception:
+            logger.exception('could not parse ticket being logged out')
+        try:
+            revoker = getattr(store, 'revoke_ticket', None)
+            if revoker is not None:
+                revoker(
+                    cookie,
+                    userid=userid,
+                    reason='logout',
+                    hashalg=self.hashalg,
+                )
+            else:
+                store.revoke(cookie)
+        except Exception:
+            logger.exception('could not record ticket revocation')
 
     def _get_cookies(self, request, value, max_age=None):
         if self.domain:
@@ -1077,6 +1220,17 @@ class AuthTktCookieHelper:
                 if decoder:
                     userid = decoder(userid)
 
+        auth_generation = None
+        for datum in user_data.split('|'):
+            if datum.startswith('authver:'):
+                try:
+                    auth_generation = int(datum[len('authver:') :])
+                except ValueError:
+                    auth_generation = None
+
+        if self._ticket_is_revoked(cookie, userid, auth_generation):
+            return None
+
         reissue = self.reissue_time is not None
 
         if reissue and not hasattr(request, '_authtkt_reissued'):
@@ -1110,6 +1264,7 @@ class AuthTktCookieHelper:
         """Return a set of expires Set-Cookie headers, which will destroy
         any existing auth_tkt cookie when attached to a response"""
         request._authtkt_reissue_revoked = True
+        self._revoke_present_ticket(request)
         return self._get_cookies(request, None)
 
     def remember(self, request, userid, max_age=None, tokens=()):
@@ -1132,6 +1287,7 @@ class AuthTktCookieHelper:
           found in the request and unpacked.  Default: ``()``.
         """
         max_age = self.max_age if max_age is None else int(max_age)
+        canonical_userid = userid
 
         environ = request.environ
 
@@ -1160,6 +1316,11 @@ class AuthTktCookieHelper:
 
         userid = encoder(userid)
         user_data = 'userid_type:%s' % encoding
+        if self.revocation is not None:
+            user_data = '%s|authver:%s' % (
+                user_data,
+                self._current_user_generation(canonical_userid),
+            )
 
         new_tokens = []
         for token in tokens:
