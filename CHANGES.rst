@@ -4,6 +4,26 @@ unreleased
 Features
 --------
 
+- Add :mod:`pyramid.blocks`, a block-based homepage composition subsystem
+  for sites whose home page is assembled from many independently edited
+  cells.  :class:`pyramid.blocks.BlockStore` persists the ordered batch of
+  blocks to one versioned JSON file with atomic commits, ``fsync`` and
+  advisory file locking; every instance sharing the file reads the same
+  revisioned batch and observes an edit on its next read, and a restarted
+  process loads the file instead of falling back to placeholders.  Truncated
+  or corrupt stores are quarantined and recovered from the ``.bak`` copy.
+  :func:`pyramid.blocks.decode_legacy_records` migrates the old "raw HTML
+  stuffed into one column" exports (JSON/CSV/row shapes, alias and Chinese
+  column names, double-encoded values and ``{}`` brace remnants) into
+  ``html`` blocks that render verbatim.  :class:`pyramid.blocks.PageComposer`
+  renders each block in its own error boundary so one broken cell only
+  replaces itself with a marked fallback while other blocks and form blocks
+  keep working, caches cell HTML per block revision, and returns
+  revision patches containing only changed cells; ``config.include(
+  "pyramid.blocks")`` wires the homepage, one-cell, patch, upsert and form
+  submission views plus a small vanilla-JS client that swaps only the changed
+  ``data-block-id`` cell.
+
 - Remove ``setuptools`` as a dependency.
   See https://github.com/Pylons/pyramid/pull/3847
 

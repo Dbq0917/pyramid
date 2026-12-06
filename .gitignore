@@ -27,6 +27,8 @@ jyenv/
 pypyenv/
 env*/
 venv/
+.venv/
+.pytest_cache/
 .cache/
 .python-version
 uv.lock
